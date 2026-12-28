@@ -1,0 +1,149 @@
+# cellDST for Pi Roam's stores: a two-node celld fleet on its own S3 bucket (rustfs). The Pi Roam pod reaches the
+# fleet's Worker listener through the `celld` Service; any node routes a cell's request to its owner. Secrets
+# `celld-bucket` (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY) and `pi-roam-store` (STORE_TOKEN) are made by
+# scripts/cluster-up.sh, which also fills in ${IMAGE}, the pushed celld image by digest.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pi
+  labels:
+    # Substrate's API admits pods of labeled namespaces only (its ate-api-server NetworkPolicy): Pi Roam makes and
+    # deletes sandboxes' actors.
+    ate.dev/api-access: "true"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: celld-bucket
+  namespace: pi
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 5Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: celld-bucket
+  namespace: pi
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: celld-bucket}}
+  template:
+    metadata: {labels: {app: celld-bucket}}
+    spec:
+      securityContext: {fsGroup: 10001, runAsGroup: 10001, runAsUser: 10001}
+      containers:
+      - name: rustfs
+        image: rustfs/rustfs:1.0.3@sha256:9ca9559533b537d10482fe923288b676ad08f92a7069d9a17327fbae3cab688b
+        env:
+        - {name: RUSTFS_ADDRESS, value: ":9000"}
+        - {name: RUSTFS_VOLUMES, value: /data}
+        - name: RUSTFS_ACCESS_KEY
+          valueFrom: {secretKeyRef: {name: celld-bucket, key: AWS_ACCESS_KEY_ID}}
+        - name: RUSTFS_SECRET_KEY
+          valueFrom: {secretKeyRef: {name: celld-bucket, key: AWS_SECRET_ACCESS_KEY}}
+        ports: [{containerPort: 9000, name: s3}]
+        volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: celld-bucket}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: celld-bucket
+  namespace: pi
+spec:
+  selector: {app: celld-bucket}
+  ports: [{port: 9000, targetPort: 9000, name: s3}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: celld-bucket-init
+  namespace: pi
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: create-bucket
+        image: amazon/aws-cli:2.38.5@sha256:c8156a0e74e13929a42d7e60f0d4e14e7d28d980cd21822505d4bff80e5460c1
+        envFrom: [{secretRef: {name: celld-bucket}}]
+        env:
+        - {name: AWS_REGION, value: us-east-1}
+        - {name: AWS_ENDPOINT_URL, value: "http://celld-bucket.pi.svc:9000"}
+        command:
+        - /bin/sh
+        - -c
+        - |
+          for i in $(seq 1 60); do
+            aws s3api head-bucket --bucket pi-roam-cells && exit 0
+            aws s3api create-bucket --bucket pi-roam-cells && exit 0
+            sleep 2
+          done
+          exit 1
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: celld
+  namespace: pi
+spec:
+  serviceName: celld-peers
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector: {matchLabels: {app: celld}}
+  template:
+    metadata: {labels: {app: celld}}
+    spec:
+      containers:
+      - name: celld
+        image: ${IMAGE}
+        args: [--bucket, s3://pi-roam-cells, --endpoint, "http://celld-bucket.pi.svc:9000", --region, us-east-1,
+               --listen, "0.0.0.0:8080", --internal-listen, "$(POD_IP):8081", --advertise, "$(POD_IP):8081"]
+        env:
+        - name: POD_IP
+          valueFrom: {fieldRef: {fieldPath: status.podIP}}
+        # A restart must come back as the same node, next to the state volume it left: it then
+        # recovers its own log and answers seals for it. A random ID per process abandons that log
+        # and the follower data on the volume, and its old address then refuses the seal.
+        - name: CELLD_NODE
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        - {name: CELLD_WATCH, value: /var/lib/celld/state}
+        # The store client sends at most 4 MiB of JSON a request, but one write (a large value) goes whole.
+        - {name: CELLD_MAX_BUFFERED_BODY_BYTES, value: "67108864"}
+        envFrom: [{secretRef: {name: celld-bucket}}]
+        ports:
+        - {containerPort: 8080, name: http}
+        - {containerPort: 8081, name: peer}
+        readinessProbe:
+          httpGet: {path: /healthz, port: 8080}
+          periodSeconds: 5
+        volumeMounts: [{name: state, mountPath: /var/lib/celld}]
+  volumeClaimTemplates:
+  - metadata: {name: state}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 2Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: celld-peers
+  namespace: pi
+spec:
+  clusterIP: None
+  selector: {app: celld}
+  ports: [{port: 8081, name: peer}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: celld
+  namespace: pi
+spec:
+  selector: {app: celld}
+  ports: [{port: 8080, targetPort: 8080, name: http}]

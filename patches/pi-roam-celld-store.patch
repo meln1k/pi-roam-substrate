@@ -1,0 +1,530 @@
+diff --git a/apps/roam/src/celld-store.ts b/apps/roam/src/celld-store.ts
+new file mode 100644
+index 0000000..e0fc9e6
+--- /dev/null
++++ b/apps/roam/src/celld-store.ts
+@@ -0,0 +1,444 @@
++// The server's and the session workers' Chord stores on cellDST (fork: pi-roam-substrate).
++//
++// With `PI_ROAM_CELLD_URL` set, a store file below `PI_ROAM_CELLD_DATA_DIR` (the server's `server/store.sqlite`, a
++// session's `workers/<session>/store.sqlite`) lives in a celld Durable Object cell, one per store
++// (celld-store/index.js). The local file is the copy reads run on; each commit sends its writes to the cell first,
++// which applies them in one transaction and acknowledges once they are durable, and commits locally after. The cell is
++// the store of record.
++//
++// The copy's sequence number lives in the copy itself (table `__celld_seq`), written in the same local transaction as
++// the commit's writes, so copy and number never disagree. Opening (`syncCelldStore`) compares it with the cell's:
++// - equal: open as is;
++// - behind (a crash between the cell's commit and the local one): rebuild the copy from the cell, in a new file;
++// - no number and an empty copy (a fresh volume): rebuild from the cell;
++// - no number, a store here, and an empty cell (a Pi moving onto celld): the copy becomes the cell's first commit;
++// - marked for reseed (`markCelldReseed`: a restore or a migration replaced the copy): the copy replaces the cell;
++// - ahead, or no number with data on both sides: refused, nothing changed; the error says how to choose a side.
++// Every commit names the sequence it builds on, so a second writer of the same cell is refused (409). A commit larger
++// than one request (celld buffers 8 MiB) goes up in staged parts and is applied by the cell in one transaction.
++// A commit whose outcome is unknown breaks this database: Chord stops the store on the failed commit and the server
++// exits (`storage_failed`); `#broken` keeps reads made before that from answering out of a copy behind the cell. The
++// next open rebuilds the copy.
++//
++// Chord's SQL is deterministic (no time or random functions, no RETURNING, STRICT tables, no AUTOINCREMENT), so
++// replaying a commit's statements on the cell gives the copy's state.
++
++import { randomBytes } from "node:crypto";
++import { chmodSync, existsSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
++import { join, relative, sep } from "node:path";
++import { DatabaseSync, type SQLInputValue } from "node:sqlite";
++import type { SqliteDatabase, SqliteExecutor, SqliteValue } from "@earendil-works/chord/sqlite";
++import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
++
++/** The copy's own table: its sequence number and whether it replaces the cell at the next open. */
++const STATE = "__celld_seq";
++/** At most this much JSON per request; celld buffers 8 MiB of a body. */
++const PART_BYTES = 4 * 1024 * 1024;
++
++type Wire = null | number | string | { $b: string };
++type Write = { sql: string; params: Wire[] };
++type CelldConfig = { url: string; token: string; root: string; prefix: string; reseed: boolean };
++
++/** Where the cells are: from the environment, or undefined when the stores stay local. */
++export function celldConfig(): CelldConfig | undefined {
++	const url = process.env.PI_ROAM_CELLD_URL;
++	const root = process.env.PI_ROAM_CELLD_DATA_DIR;
++	if (!url || !root) return undefined;
++	const token = process.env.PI_ROAM_CELLD_TOKEN;
++	if (!token) throw new Error("pi-roam: PI_ROAM_CELLD_URL is set but PI_ROAM_CELLD_TOKEN is not");
++	return {
++		url: url.replace(/\/$/, ""),
++		token,
++		root,
++		prefix: process.env.PI_ROAM_CELLD_PI ?? "default",
++		reseed: process.env.PI_ROAM_CELLD_RESEED === "1",
++	};
++}
++
++/** The cell of store file `path`, or undefined for a file that stays local (a migration's copy, a test's). */
++export function celldCellOf(path: string, root: string, prefix: string): string | undefined {
++	const parts = relative(root, path).split(sep);
++	if (parts.length === 2 && parts[0] === "server" && parts[1] === "store.sqlite") return `${prefix}/server`;
++	if (parts.length === 3 && parts[0] === "workers" && parts[2] === "store.sqlite")
++		return `${prefix}/session/${parts[1]}`;
++	return undefined;
++}
++
++/**
++ * At a server's start, before anything reads the store: refuses a `PI_ROAM_CELLD_DATA_DIR` that is not data directory
++ * `dataDir` (every store would quietly stay local), then brings the server store's copy up to its cell.
++ */
++export async function prepareCelld(dataDir: string): Promise<void> {
++	const config = celldConfig();
++	if (config === undefined) return;
++	if (realpathSync(config.root) !== realpathSync(dataDir)) {
++		throw new Error(`pi-roam: PI_ROAM_CELLD_DATA_DIR is ${config.root}, but this Pi's data directory is ${dataDir}`);
++	}
++	const path = join(dataDir, "server", "store.sqlite");
++	await syncCelldStore(path, celldCellOf(path, config.root, config.prefix)!, config);
++}
++
++/** Marks the store files that `entries` (a restore's or a migration's, below `dataDir`) replaced: each replaces its cell. */
++export function markCelldReseed(dataDir: string, entries: readonly string[]): void {
++	if (celldConfig() === undefined) return;
++	const paths: string[] = [];
++	if (entries.includes("server")) paths.push(join(dataDir, "server", "store.sqlite"));
++	if (entries.includes("workers") && existsSync(join(dataDir, "workers"))) {
++		for (const entry of readdirSync(join(dataDir, "workers"), { withFileTypes: true })) {
++			if (entry.isDirectory()) paths.push(join(dataDir, "workers", entry.name, "store.sqlite"));
++		}
++	}
++	for (const path of paths.filter((p) => existsSync(p))) {
++		const db = new DatabaseSync(path);
++		try {
++			ensureState(db);
++			db.prepare(`UPDATE ${STATE} SET reseed = 1 WHERE singleton = 1`).run();
++		} finally {
++			db.close();
++		}
++	}
++}
++
++class Cell {
++	readonly name: string;
++	readonly #base: string;
++	readonly #token: string;
++
++	constructor(url: string, token: string, name: string) {
++		this.name = name;
++		this.#base = `${url}/cells/${encodeURIComponent(name)}`;
++		this.#token = token;
++	}
++
++	async #call<T>(method: string, path: string, body?: unknown): Promise<{ status: number; body: T }> {
++		const response = await fetch(`${this.#base}${path}`, {
++			method,
++			headers: { authorization: `Bearer ${this.#token}`, "content-type": "application/json" },
++			body: body === undefined ? undefined : JSON.stringify(body),
++			signal: AbortSignal.timeout(60_000),
++		});
++		const text = await response.text();
++		if (response.status !== 200 && response.status !== 409) {
++			throw new Error(`celld ${method} ${this.#base}${path}: ${response.status} ${text.slice(0, 500)}`);
++		}
++		return { status: response.status, body: JSON.parse(text) as T };
++	}
++
++	async seq(): Promise<number> {
++		return (await this.#call<{ seq: number }>("GET", "")).body.seq;
++	}
++
++	/** The statements that rebuild the cell from nothing, page by page, all of one sequence number. */
++	async dump(): Promise<{ seq: number; writes: Write[] }> {
++		for (let attempt = 0; attempt < 3; attempt++) {
++			const writes: Write[] = [];
++			let seq: number | undefined;
++			let cursor: string | null = "";
++			while (cursor !== null) {
++				const path: string = cursor === "" ? "/dump" : `/dump?cursor=${encodeURIComponent(cursor)}`;
++				const page = (await this.#call<{ seq: number; writes: Write[]; next: string | null }>("GET", path)).body;
++				if (seq !== undefined && page.seq !== seq) break;
++				seq = page.seq;
++				for (const write of page.writes) writes.push(write);
++				cursor = page.next;
++			}
++			if (cursor === null && seq !== undefined) return { seq, writes };
++		}
++		throw new Error(`celld: cell ${this.name} kept changing while it was read`);
++	}
++
++	/**
++	 * Applies `writes` on top of `base` (after dropping everything when `replace`), in one transaction of the cell; the
++	 * new sequence number, or throws (409: another writer moved the cell).
++	 */
++	async commit(base: number, writes: Write[], replace = false): Promise<number> {
++		const parts = split(writes);
++		let request: object = { base, writes, replace };
++		if (parts.length > 1) {
++			const id = randomBytes(12).toString("hex");
++			for (const part of parts) await this.#expect(this.#call("POST", "/stage", { id, base, writes: part }), base);
++			request = { base, staged: id, replace };
++		}
++		return this.#expect(this.#call<{ seq: number }>("POST", "/commit", request), base);
++	}
++
++	async #expect(answer: Promise<{ status: number; body: { seq: number; error?: string } }>, base: number) {
++		const { status, body } = await answer;
++		if (status === 409)
++			throw new Error(`celld: cell ${this.name} is at ${body.seq}, not this copy's ${base} (${body.error})`);
++		return body.seq;
++	}
++}
++
++/** `writes` in parts of at most `PART_BYTES` of JSON each (a single larger write is a part of its own). */
++function split(writes: Write[]): Write[][] {
++	const parts: Write[][] = [[]];
++	let size = 0;
++	for (const write of writes) {
++		const bytes = JSON.stringify(write).length;
++		if (size + bytes > PART_BYTES && parts.at(-1)!.length > 0) {
++			parts.push([]);
++			size = 0;
++		}
++		parts.at(-1)!.push(write);
++		size += bytes;
++	}
++	return parts;
++}
++
++function toWire(value: SqliteValue): Wire {
++	if (value instanceof Uint8Array)
++		return { $b: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("base64") };
++	if (typeof value === "bigint") {
++		if (value > BigInt(Number.MAX_SAFE_INTEGER) || value < BigInt(Number.MIN_SAFE_INTEGER)) {
++			throw new RangeError(`celld cannot bind ${value} without losing precision`);
++		}
++		return Number(value);
++	}
++	return value;
++}
++
++function fromWire(value: Wire): SQLInputValue {
++	if (value !== null && typeof value === "object") return new Uint8Array(Buffer.from(value.$b, "base64"));
++	return value;
++}
++
++const quote = (name: string): string => `"${name.replaceAll('"', '""')}"`;
++
++/** The tables, indexes, triggers and views a dump carries: neither SQLite's nor this module's. */
++const OWN_OBJECTS = `sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE '\\_\\_celld\\_%' ESCAPE '\\'`;
++
++/** Records the writes a transaction makes, reading through it. */
++class Recording implements SqliteExecutor {
++	readonly writes: Write[] = [];
++	readonly #inner: SqliteExecutor;
++
++	constructor(inner: SqliteExecutor) {
++		this.#inner = inner;
++	}
++
++	async exec(sql: string): Promise<void> {
++		await this.#inner.exec(sql);
++		this.writes.push({ sql, params: [] });
++	}
++
++	async run(sql: string, ...params: SqliteValue[]): Promise<void> {
++		await this.#inner.run(sql, ...params);
++		this.writes.push({ sql, params: params.map(toWire) });
++	}
++
++	async runCounted(sql: string, ...params: SqliteValue[]): Promise<number> {
++		const count = await this.#inner.runCounted(sql, ...params);
++		this.writes.push({ sql, params: params.map(toWire) });
++		return count;
++	}
++
++	get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
++		return this.#inner.get<T>(sql, ...params);
++	}
++
++	all<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T[]> {
++		return this.#inner.all<T>(sql, ...params);
++	}
++}
++
++/** What a transaction has changed so far: rows (`total_changes()`) and schema (`schema_version`). */
++async function changeMark(executor: SqliteExecutor): Promise<string> {
++	const rows = await executor.get<{ changes: number }>("SELECT total_changes() AS changes");
++	const schema = await executor.get<{ schema_version: number }>("PRAGMA schema_version");
++	return `${rows?.changes}:${schema?.schema_version}`;
++}
++
++class CelldDatabase implements SqliteDatabase {
++	readonly #writer: SqliteDatabase;
++	// Reads run on a connection of their own, on the last committed state, so they don't wait behind a commit's round
++	// trip to the cell (the writer's transaction holds its connection's queue for it).
++	readonly #reader: SqliteDatabase;
++	readonly #cell: Cell;
++	#seq: number;
++	#broken: Error | undefined;
++
++	constructor(writer: SqliteDatabase, reader: SqliteDatabase, cell: Cell, seq: number) {
++		this.#writer = writer;
++		this.#reader = reader;
++		this.#cell = cell;
++		this.#seq = seq;
++	}
++
++	#check(): void {
++		if (this.#broken !== undefined)
++			throw new Error(`celld store unusable: ${this.#broken.message}`, { cause: this.#broken });
++	}
++
++	async exec(sql: string): Promise<void> {
++		await this.transaction((t) => t.exec(sql));
++	}
++
++	async run(sql: string, ...params: SqliteValue[]): Promise<void> {
++		await this.transaction((t) => t.run(sql, ...params));
++	}
++
++	runCounted(sql: string, ...params: SqliteValue[]): Promise<number> {
++		return this.transaction((t) => t.runCounted(sql, ...params));
++	}
++
++	async get<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T | undefined> {
++		this.#check();
++		return this.#reader.get<T>(sql, ...params);
++	}
++
++	async all<T extends object>(sql: string, ...params: SqliteValue[]): Promise<T[]> {
++		this.#check();
++		return this.#reader.all<T>(sql, ...params);
++	}
++
++	async transaction<T>(callback: (transaction: SqliteExecutor) => Promise<T>): Promise<T> {
++		this.#check();
++		let sent = false;
++		try {
++			return await this.#writer.transaction(async (local) => {
++				const before = await changeMark(local);
++				const recording = new Recording(local);
++				const value = await callback(recording);
++				// Writes that changed nothing (Chord's `IF NOT EXISTS` migrations at each open) don't go to the cell.
++				if (recording.writes.length > 0 && (await changeMark(local)) !== before) {
++					this.#check();
++					// Sent before the local commit: a failure from here on leaves the cell unchanged or unknown.
++					sent = true;
++					const seq = await this.#cell.commit(this.#seq, recording.writes);
++					await local.run(`UPDATE ${STATE} SET seq = ? WHERE singleton = 1`, seq);
++					this.#seq = seq;
++				}
++				return value;
++			});
++		} catch (error) {
++			if (sent) this.#broken ??= error instanceof Error ? error : new Error(String(error));
++			throw error;
++		}
++	}
++
++	async close(): Promise<void> {
++		try {
++			await this.#reader.close();
++		} finally {
++			await this.#writer.close();
++		}
++	}
++}
++
++/** Store file `path` as cell `name`: its copy brought up to the cell first (`syncCelldStore`). */
++export async function openCelldDatabase(path: string, name: string, config: CelldConfig): Promise<SqliteDatabase> {
++	const seq = await syncCelldStore(path, name, config);
++	const writer = await openNodeSqliteDatabase(path);
++	const reader = await openNodeSqliteDatabase(path, { mode: "read-only" });
++	return new CelldDatabase(writer, reader, new Cell(config.url, config.token, name), seq);
++}
++
++/** The copy's state: its sequence number (undefined: none), whether it replaces the cell, whether it holds a store. */
++function readState(path: string): { seq: number | undefined; reseed: boolean; data: boolean } {
++	if (!existsSync(path)) return { seq: undefined, reseed: false, data: false };
++	// Read-write: a read-only connection can't open a WAL file whose shared memory file is gone.
++	const db = new DatabaseSync(path);
++	try {
++		const own = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND ${OWN_OBJECTS} LIMIT 1`).get();
++		const hasState = db.prepare("SELECT 1 FROM sqlite_master WHERE name = ?").get(STATE) !== undefined;
++		const row = hasState
++			? (db.prepare(`SELECT seq, reseed FROM ${STATE} WHERE singleton = 1`).get() as { seq: number; reseed: number })
++			: undefined;
++		return { seq: row?.reseed ? undefined : row?.seq, reseed: row?.reseed === 1, data: own !== undefined };
++	} finally {
++		db.close();
++	}
++}
++
++/** Makes the copy's state table when it has none (sequence 0, no reseed). */
++function ensureState(db: DatabaseSync): void {
++	db.exec(
++		`CREATE TABLE IF NOT EXISTS ${STATE} (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), seq INTEGER NOT NULL,
++		 reseed INTEGER NOT NULL DEFAULT 0) STRICT`,
++	);
++	db.exec(`INSERT OR IGNORE INTO ${STATE} (singleton, seq) VALUES (1, 0)`);
++}
++
++function writeState(db: DatabaseSync, seq: number): void {
++	ensureState(db);
++	db.prepare(`UPDATE ${STATE} SET seq = ?, reseed = 0 WHERE singleton = 1`).run(seq);
++}
++
++/** Brings store file `path`'s copy up to cell `name` (see the file's head); the sequence number both are at. */
++export async function syncCelldStore(path: string, name: string, config: CelldConfig): Promise<number> {
++	const cell = new Cell(config.url, config.token, name);
++	const remote = await cell.seq();
++	const local = readState(path);
++	if (local.reseed || (config.reseed && local.data && local.seq !== remote)) return pushCopy(path, cell, remote, true);
++	if (local.seq === remote) return remote;
++	if (local.seq === undefined && local.data) {
++		if (remote === 0) return pushCopy(path, cell, 0, false);
++		refuse(path, cell, remote, "a store that never was on celld, beside");
++	}
++	if (local.seq !== undefined && local.seq > remote) refuse(path, cell, remote, `at ${local.seq}, ahead of`);
++	return rebuildCopy(path, cell);
++}
++
++function refuse(path: string, cell: Cell, remote: number, what: string): never {
++	throw new Error(
++		`celld: ${path} is ${what} cell ${cell.name} (at ${remote}); nothing was changed. To keep the cell's state, remove ` +
++			`${path}; to make this copy the cell's state, start once with PI_ROAM_CELLD_RESEED=1.`,
++	);
++}
++
++/** Makes the copy the cell's state (after dropping the cell's, when `replace`), in one commit on `base`. */
++async function pushCopy(path: string, cell: Cell, base: number, replace: boolean): Promise<number> {
++	const db = new DatabaseSync(path);
++	try {
++		const writes = dumpWrites(db);
++		const seq = writes.length === 0 && !replace ? base : await cell.commit(base, writes, replace);
++		writeState(db, seq);
++		return seq;
++	} finally {
++		db.close();
++	}
++}
++
++/** Replaces the copy with the cell's state: built in a new file, then renamed over the copy. */
++async function rebuildCopy(path: string, cell: Cell): Promise<number> {
++	const { seq, writes } = await cell.dump();
++	const built = `${path}.celld-rebuild`;
++	for (const file of [built, `${built}-journal`]) rmSync(file, { force: true });
++	const db = new DatabaseSync(built);
++	try {
++		db.exec("BEGIN");
++		for (const { sql, params } of writes) {
++			if (params.length === 0) db.exec(sql);
++			else db.prepare(sql).run(...params.map(fromWire));
++		}
++		writeState(db, seq);
++		db.exec("COMMIT");
++	} finally {
++		db.close();
++	}
++	chmodSync(built, 0o600);
++	for (const file of [`${path}-wal`, `${path}-shm`]) rmSync(file, { force: true });
++	renameSync(built, path);
++	return seq;
++}
++
++/** The statements that rebuild `db` from nothing: tables, their rows, then indexes, triggers and views. */
++function dumpWrites(db: DatabaseSync): Write[] {
++	const objects = db
++		.prepare(`SELECT type, name, sql FROM sqlite_master WHERE ${OWN_OBJECTS} ORDER BY type <> 'table', rowid`)
++		.all() as { type: string; name: string; sql: string }[];
++	const writes: Write[] = [];
++	for (const object of objects.filter((o) => o.type === "table")) writes.push({ sql: object.sql, params: [] });
++	for (const object of objects.filter((o) => o.type === "table")) {
++		for (const row of db.prepare(`SELECT * FROM ${quote(object.name)}`).all() as Record<string, SqliteValue>[]) {
++			const columns = Object.keys(row);
++			writes.push({
++				sql: `INSERT INTO ${quote(object.name)} (${columns.map(quote).join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
++				params: columns.map((c) => toWire(row[c] as SqliteValue)),
++			});
++		}
++	}
++	for (const object of objects.filter((o) => o.type !== "table")) writes.push({ sql: object.sql, params: [] });
++	return writes;
++}
+diff --git a/apps/roam/src/files.ts b/apps/roam/src/files.ts
+index 9b160a5..0efbfc8 100644
+--- a/apps/roam/src/files.ts
++++ b/apps/roam/src/files.ts
+@@ -19,6 +19,7 @@ import { flushDir } from "@earendil-works/chord/files";
+ import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
+ import { piFoldersOn } from "@earendil-works/pi-env";
+ import type { EpochMs } from "./api/v1/shared/ids.ts";
++import { celldCellOf, celldConfig, markCelldReseed, openCelldDatabase } from "./celld-store.ts";
+ import { piOwners, userPrivateGroup } from "./config/places.ts";
+ import { distrust } from "./config/trust.ts";
+ import { checkSocketPaths } from "./local-socket.ts";
+@@ -518,6 +519,12 @@ export async function openPrivateStore(path: string, context: Context, options?:
+ 			if (error.code !== "ENOENT") throw error;
+ 		});
+ 	}
++	// Fork (pi-roam-substrate): the server's and the sessions' stores in cellDST cells when configured.
++	const celld = celldConfig();
++	const cell = celld === undefined ? undefined : celldCellOf(path, celld.root, celld.prefix);
++	if (celld !== undefined && cell !== undefined) {
++		return openStore(sqliteBackend(await openCelldDatabase(path, cell, celld)), context, options);
++	}
+ 	return openStore(sqliteBackend(await openNodeSqliteDatabase(path)), context, options);
+ }
+ 
+@@ -605,6 +612,8 @@ export async function takeStaged(dataDir: string): Promise<void> {
+ 			await rename(join(staged, name), join(dataDir, name));
+ 		}
+ 		await flushDir(dataDir);
++		// Fork (pi-roam-substrate): the taken stores replace their cells, instead of the cells undoing the restore.
++		markCelldReseed(dataDir, entries);
+ 	}
+ 	await rm(staged, { recursive: true, force: true });
+ }
+diff --git a/apps/roam/src/migrate/migrate.ts b/apps/roam/src/migrate/migrate.ts
+index fb77645..47df441 100644
+--- a/apps/roam/src/migrate/migrate.ts
++++ b/apps/roam/src/migrate/migrate.ts
+@@ -10,6 +10,7 @@ import { copyFile, lstat, readdir, readlink, rename, rm, symlink } from "node:fs
+ import { basename, dirname, join } from "node:path";
+ import { backup, DatabaseSync } from "node:sqlite";
+ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
++import { markCelldReseed } from "../celld-store.ts";
+ import { openPrivateStore, privateDirectory, stagedDir, writePrivate } from "../files.ts";
+ import { askServer, askSupervisor } from "../local-socket.ts";
+ import { preRenameHeld } from "../pre-rename.ts";
+@@ -54,6 +55,8 @@ export async function migrateDataDir(
+ 	try {
+ 		await copyDirectory(dataDir, copy, []);
+ 		const stores = await convertCopy(copy, manifests, context);
++		// Fork (pi-roam-substrate): converted outside celld, the copy's stores replace their cells at the next start.
++		markCelldReseed(copy, ["server", "workers"]);
+ 		if (options.dryRun) return { stores, backup: undefined };
+ 		await writePrivate(join(copy, COMPLETE), "");
+ 		const backupDir = `${dataDir}.pre-reset-${stamp(options.now ?? new Date())}`;
+diff --git a/apps/roam/src/server.ts b/apps/roam/src/server.ts
+index a7aa9bd..0e6824f 100644
+--- a/apps/roam/src/server.ts
++++ b/apps/roam/src/server.ts
+@@ -107,6 +107,7 @@ import { Applying } from "./applying.ts";
+ import { BaseRecords, type Bases, INSTALLED_BASES } from "./base-code.ts";
+ import { baseRoutes } from "./base-routes.ts";
+ import { sweepCache } from "./cache-sweep.ts";
++import { prepareCelld } from "./celld-store.ts";
+ import { ConfigFiles, configCandidates } from "./config/config-file.ts";
+ import type { OpenedConfig } from "./config/config-reader.ts";
+ import { type Listening, PiConfigFile } from "./config/pi-config.ts";
+@@ -377,9 +378,11 @@ export async function startServer(options: ServerOptions, context: Context): Pro
+ 		// Data staged to replace this Pi's (a restore's) is taken before anything opens it.
+ 		startStep("taking staged data");
+ 		await takeStaged(dataDir);
++		// Fork (pi-roam-substrate): the server store's copy brought up to its cell before anything reads it.
++		await privateDirectory(join(dataDir, "server"));
++		await prepareCelld(dataDir);
+ 		// A pre-reset build's data would get the reset's store schema at its first open, and open in neither build.
+ 		refusePreResetData(dataDir);
+-		await privateDirectory(join(dataDir, "server"));
+ 		const { policy } = options;
+ 		const sourcesRoot = sourceDirs(dataDir).sources;
+ 		// Shipped, the device policy's folders, the sources' links, a test's own, the owner's (target §21); each plugin's

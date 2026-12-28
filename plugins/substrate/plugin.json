@@ -1,0 +1,7 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "ate.substrate",
+	"version": "0.1.0",
+	"title": "Substrate sandboxes",
+	"description": "Agent Substrate actors as machines: sessions work in a gVisor sandbox that suspends when idle."
+}

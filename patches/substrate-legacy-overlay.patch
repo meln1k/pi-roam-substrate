@@ -1,0 +1,69 @@
+diff --git a/internal/imagecache/bundle_linux.go b/internal/imagecache/bundle_linux.go
+index 5c67d117..fc3b6889 100644
+--- a/internal/imagecache/bundle_linux.go
++++ b/internal/imagecache/bundle_linux.go
+@@ -27,6 +27,7 @@ import (
+ 	"slices"
+ 	"sort"
+ 	"strings"
++	"sync/atomic"
+ 
+ 	"golang.org/x/sys/unix"
+ )
+@@ -172,6 +173,29 @@ func mountImageVolume(mountpoint string, layers []string) error {
+ // https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=24e16e385f2272b1a9df51337a5c32d28a29c7ad
+ // https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/commit/?id=cc0918b3582c98f12cfb30bf7496496d14bff3e9
+ func mountOverlay(mountpoint string, lowers []string, upper, work string) error {
++	if legacyOverlay.Load() {
++		return mountOverlayLegacy(mountpoint, lowers, upper, work)
++	}
++	err := mountOverlayAppend(mountpoint, lowers, upper, work)
++	if !errors.Is(err, unix.EINVAL) {
++		return err
++	}
++	// A kernel without "lowerdir+" (Linux before 6.7, or 6.6.23, unless its
++	// vendor backported it) answers EINVAL: mount the old way, and keep doing so.
++	legacyErr := mountOverlayLegacy(mountpoint, lowers, upper, work)
++	if legacyErr != nil {
++		return errors.Join(err, legacyErr)
++	}
++	legacyOverlay.Store(true)
++	return nil
++}
++
++// legacyOverlay is set once a "lowerdir+" mount failed and a legacy one worked.
++var legacyOverlay atomic.Bool
++
++// mountOverlayAppend mounts the overlay through the new mount API, one
++// "lowerdir+" per layer, with no limit on their number.
++func mountOverlayAppend(mountpoint string, lowers []string, upper, work string) error {
+ 	fsfd, err := unix.Fsopen("overlay", unix.FSOPEN_CLOEXEC)
+ 	if err != nil {
+ 		return fmt.Errorf("while opening overlay fs context: %w", err)
+@@ -225,6 +249,26 @@ func mountOverlay(mountpoint string, lowers []string, upper, work string) error
+ 	return nil
+ }
+ 
++// mountOverlayLegacy mounts the overlay with mount(2) and one colon-joined
++// lowerdir, for kernels without "lowerdir+" (patches/substrate-legacy-overlay.patch
++// in pi-roam-substrate). The option string is capped at a
++// page, which limits images to roughly 30 layers.
++func mountOverlayLegacy(mountpoint string, lowers []string, upper, work string) error {
++	escaped := make([]string, len(lowers))
++	for i, lower := range lowers {
++		escaped[i] = strings.NewReplacer(`\`, `\\`, `:`, `\:`, `,`, `\,`).Replace(lower)
++	}
++	opts := "lowerdir=" + strings.Join(escaped, ":")
++	if upper != "" {
++		opts += ",upperdir=" + upper + ",workdir=" + work
++	}
++	opts += ",volatile"
++	if err := unix.Mount("overlay", mountpoint, "overlay", 0, opts); err != nil {
++		return fmt.Errorf("while mounting overlay at %q (legacy mount, %d lowers): %w", mountpoint, len(lowers), err)
++	}
++	return nil
++}
++
+ // lowerdirAppendHint names the kernel requirement when an overlay mount fails
+ // with EINVAL. Older kernels reject "lowerdir+" when it is set, or, before
+ // overlayfs moved to the new mount API, only when the superblock is created.

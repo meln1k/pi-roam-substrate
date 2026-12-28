@@ -1,0 +1,38 @@
+# ActorTemplate (protojson ateapi.ActorTemplate) for Pi Roam's sandboxes; scripts/cluster-up.sh fills in ${IMAGE}, the
+# pushed pi-sandbox image by digest, and ${NAME}, a name of the filled-in template's hash (templates can't be updated).
+# The image's entrypoint is the bridge, which answers the wakeup probe and upgrades `GET /pi-env` to pi-env on port 80;
+# /home/pi is durable.
+metadata:
+  atespace: pi-sandboxes
+  name: ${NAME}
+workerSelector:
+  matchLabels:
+    workload: pi-sandbox
+containers:
+- name: sandbox
+  image: ${IMAGE}
+  # The bridge (root) gives the durable /home/pi to pi and starts each daemon as pi: actors get no CHOWN, SETUID or
+  # SETGID by default.
+  securityContext:
+    capabilities:
+      add: [CHOWN, SETGID, SETUID]
+  env:
+  - name: HOME
+    value: /home/pi
+  wakeupProbe:
+    httpGet:
+      path: /readyz
+      port: 80
+  volumeMounts:
+  - name: home
+    mountPath: /home/pi
+resources:
+  limits:
+    cpuMillicores: 1000
+    memoryBytes: 805306368 # 768Mi
+snapshotConfig:
+  # Memory too: a suspended sandbox resumes with its kept terminals and their programs still running.
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
+volumes:
+- name: home
+  durableDir: {}

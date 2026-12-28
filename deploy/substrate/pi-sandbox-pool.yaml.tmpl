@@ -1,0 +1,30 @@
+# Worker pool for Pi Roam's Substrate sandboxes; scripts/cluster-up.sh fills in ${WORKER_IMAGE}, the gVisor worker
+# image `ate-setup publish worker-images` built. The actor template (pi-sandbox-template.yaml.tmpl) is created through
+# the ate API (`kubectl ate create actor-template`).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pi-sandboxes
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: pi-sandbox
+  namespace: pi-sandboxes
+  labels:
+    workload: pi-sandbox
+spec:
+  # Three workers, one running actor each: a sandbox in use plus the two the end-to-end test runs at once. A sandbox that
+  # finds no free worker fails to resume ("no worker has room"); idle ones suspend and free theirs.
+  replicas: 3
+  workerImage: ${WORKER_IMAGE}
+  sandboxClasses:
+  - name: gvisor
+  template:
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 250m
+        memory: 1Gi

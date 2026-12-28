@@ -1,0 +1,98 @@
+# Pi Roam (the cellDST fork) with the Substrate plugin. Its stores live in the celld fleet (celld.yaml.tmpl); the volume at
+# /var/lib/pi keeps their local copies in the data folder and what stays local: the vault's key beside it, uploads,
+# plugin builds, logs. It runs as ServiceAccount pi-roam, whose SPIFFE ID (spiffe://cluster.local/ns/pi/sa/pi-roam) the
+# router admits and the pi-sandboxes atespace's access policy makes an editor. Secret `pi-roam-store` (STORE_TOKEN) is
+# made by scripts/cluster-up.sh, which also fills in ${IMAGE} (the pushed pi-roam image by digest) and
+# ${SANDBOX_TEMPLATE} (the ActorTemplate of the current sandbox image). Secret `opencode` (OPENCODE_API_KEY), when present, gives this Pi the OpenCode Go model
+# provider that models.json declares. Its key is read from the mounted file for each request and never stored ("$NAME"
+# would not do: Pi Roam reads those from a fresh login shell, which doesn't see the pod's environment).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pi-roam
+  namespace: pi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pi-roam-models
+  namespace: pi
+data:
+  models.json: |
+    { "providers": { "opencode-go": { "apiKey": "!cat /run/secrets/opencode/OPENCODE_API_KEY" } } }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pi-roam
+  namespace: pi
+spec:
+  serviceName: pi-roam
+  replicas: 1
+  selector: {matchLabels: {app: pi-roam}}
+  template:
+    metadata: {labels: {app: pi-roam}}
+    spec:
+      serviceAccountName: pi-roam
+      initContainers:
+      # Pi refuses a data folder others may write to; a fresh volume is root's and world-writable.
+      - name: data-owner
+        image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        command: [sh, -c, "chown 1000:1000 /var/lib/pi && chmod 0700 /var/lib/pi"]
+        volumeMounts: [{name: data, mountPath: /var/lib/pi}]
+      containers:
+      - name: pi-roam
+        image: ${IMAGE}
+        env:
+        - {name: PI_ROAM_CELLD_URL, value: "http://celld.pi.svc:8080"}
+        # PI_ROAM_CELLD_DATA_DIR comes from the entrypoint, the data folder it starts Pi on.
+        - {name: PI_ROAM_CELLD_PI, value: pi-roam-0}
+        - {name: PI_SUBSTRATE_TEMPLATE, value: "${SANDBOX_TEMPLATE}"}
+        - name: PI_ROAM_CELLD_TOKEN
+          valueFrom: {secretKeyRef: {name: pi-roam-store, key: STORE_TOKEN}}
+        - name: PI_ROAM_PUBLIC_HOST
+          valueFrom: {configMapKeyRef: {name: pi-roam, key: publicHost, optional: true}}
+        ports: [{containerPort: 8799, name: http}]
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/pi}
+        - {name: models, mountPath: /var/lib/pi/data/models.json, subPath: models.json, readOnly: true}
+        - {name: opencode, mountPath: /run/secrets/opencode, readOnly: true}
+        - {name: podidentity, mountPath: /run/podidentity.podcert.ate.dev, readOnly: true}
+        - {name: servicedns, mountPath: /run/servicedns.podcert.ate.dev, readOnly: true}
+      volumes:
+      - name: models
+        configMap: {name: pi-roam-models}
+      - name: opencode
+        secret: {secretName: opencode, optional: true}
+      # The pod's SPIFFE certificate, for atenet-router and ate-api-server.
+      - name: podidentity
+        projected:
+          sources:
+          - podCertificate:
+              signerName: podidentity.podcert.ate.dev/identity
+              keyType: ECDSAP256
+              credentialBundlePath: credential-bundle.pem
+      # The CA of Substrate's Service certificates, to verify the router and the API.
+      - name: servicedns
+        projected:
+          sources:
+          - clusterTrustBundle:
+              signerName: servicedns.podcert.ate.dev/identity
+              labelSelector:
+                matchLabels:
+                  podcert.ate.dev/canarying: live
+              path: trust-bundle.pem
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 5Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pi-roam
+  namespace: pi
+spec:
+  selector: {app: pi-roam}
+  ports: [{port: 8799, targetPort: 8799, name: http}]

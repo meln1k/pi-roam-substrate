@@ -1,0 +1,21 @@
+# atelet pulls actor images itself and maps localhost:5001 to kind's in-network registry name, kind-registry:5000
+# (its --localhost-registry-replacement in the kind profile). On k3s that name is this Service, which points at the
+# registry container's port on the node IP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kind-registry
+  namespace: ate-system
+spec:
+  ports: [{port: 5000, targetPort: 5000}]
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: kind-registry-1
+  namespace: ate-system
+  labels:
+    kubernetes.io/service-name: kind-registry
+addressType: IPv4
+endpoints: [{addresses: ["10.200.0.1"]}]
+ports: [{port: 5000, protocol: TCP}]

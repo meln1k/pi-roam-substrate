@@ -164,8 +164,9 @@ sed "s#\${IMAGE}#localhost:5001/celld@$celld#" "$ROOT/deploy/pi/celld.yaml.tmpl"
 kubectl -n pi wait --for=condition=complete job/celld-bucket-init --timeout=180s
 "$ROOT/scripts/deploy-store-app.sh"
 kubectl -n pi rollout status statefulset/celld --timeout=180s
+kubectl apply -f "$ROOT/deploy/pi/pi-roam-policy.yaml"
 # A new template or image changes the pod spec, so the Pi restarts onto it.
 sed -e "s#\${IMAGE}#localhost:5001/pi-roam@$pi_roam#" -e "s#\${SANDBOX_TEMPLATE}#$template#" \
 	"$ROOT/deploy/pi/pi-roam.yaml.tmpl" | kubectl apply -f -
 kubectl -n pi rollout status statefulset/pi-roam --timeout=300s
-kubectl -n pi logs pi-roam-0 -c pi-roam | grep -m1 'Open http' || true
+"$ROOT/scripts/owner-link.sh" || true

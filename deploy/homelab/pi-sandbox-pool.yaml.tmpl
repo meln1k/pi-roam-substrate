@@ -1,0 +1,24 @@
+# deploy/substrate/pi-sandbox-pool.yaml.tmpl for an existing Substrate install: the pool lives in namespace pi, beside
+# Pi Roam, and ${WORKER_IMAGE} is the gVisor worker image that install already runs (README).
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: pi-sandbox
+  namespace: pi
+  labels:
+    workload: pi-sandbox
+spec:
+  # Three workers, one running actor each: a sandbox in use plus the two the end-to-end test runs at once. A sandbox that
+  # finds no free worker fails to resume ("no worker has room"); idle ones suspend and free theirs.
+  replicas: 3
+  workerImage: ${WORKER_IMAGE}
+  sandboxClasses:
+  - name: gvisor
+  template:
+    resources:
+      limits:
+        cpu: "1"
+        memory: 1Gi
+      requests:
+        cpu: 250m
+        memory: 1Gi

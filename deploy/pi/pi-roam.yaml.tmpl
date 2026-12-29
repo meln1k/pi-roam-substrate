@@ -35,10 +35,11 @@ spec:
     spec:
       serviceAccountName: pi-roam
       initContainers:
-      # Pi refuses a data folder others may write to; a fresh volume is root's and world-writable.
+      # Pi refuses a data folder others may write to; a fresh volume is root's and world-writable. The data folder is
+      # made here too: the models.json mount below would otherwise make it as root, and Pi can't write in it.
       - name: data-owner
         image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
-        command: [sh, -c, "chown 1000:1000 /var/lib/pi && chmod 0700 /var/lib/pi"]
+        command: [sh, -c, "mkdir -p /var/lib/pi/data && chown 1000:1000 /var/lib/pi /var/lib/pi/data && chmod 0700 /var/lib/pi /var/lib/pi/data"]
         volumeMounts: [{name: data, mountPath: /var/lib/pi}]
       containers:
       - name: pi-roam
@@ -53,15 +54,22 @@ spec:
         - name: PI_ROAM_PUBLIC_HOST
           valueFrom: {configMapKeyRef: {name: pi-roam, key: publicHost, optional: true}}
         ports: [{containerPort: 8799, name: http}]
+        resources:
+          requests: {cpu: 250m, memory: 1Gi}
+          limits: {memory: 4Gi}
         volumeMounts:
         - {name: data, mountPath: /var/lib/pi}
         - {name: models, mountPath: /var/lib/pi/data/models.json, subPath: models.json, readOnly: true}
+        # A file, not the folder: a ConfigMap folder holds symlinks into a world-writable one, which Pi refuses.
+        - {name: policy, mountPath: /etc/pi/pi.json, subPath: pi.json, readOnly: true}
         - {name: opencode, mountPath: /run/secrets/opencode, readOnly: true}
         - {name: podidentity, mountPath: /run/podidentity.podcert.ate.dev, readOnly: true}
         - {name: servicedns, mountPath: /run/servicedns.podcert.ate.dev, readOnly: true}
       volumes:
       - name: models
         configMap: {name: pi-roam-models}
+      - name: policy
+        configMap: {name: pi-roam-policy, defaultMode: 0644}
       - name: opencode
         secret: {secretName: opencode, optional: true}
       # The pod's SPIFFE certificate, for atenet-router and ate-api-server.

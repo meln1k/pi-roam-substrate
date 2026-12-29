@@ -1,9 +1,9 @@
 diff --git a/apps/roam/src/celld-store.ts b/apps/roam/src/celld-store.ts
 new file mode 100644
-index 0000000..e0fc9e6
+index 000000000..ece1d9c08
 --- /dev/null
 +++ b/apps/roam/src/celld-store.ts
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,449 @@
 +// The server's and the session workers' Chord stores on cellDST (fork: pi-roam-substrate).
 +//
 +// With `PI_ROAM_CELLD_URL` set, a store file below `PI_ROAM_CELLD_DATA_DIR` (the server's `server/store.sqlite`, a
@@ -82,6 +82,11 @@ index 0000000..e0fc9e6
 +	}
 +	const path = join(dataDir, "server", "store.sqlite");
 +	await syncCelldStore(path, celldCellOf(path, config.root, config.prefix)!, config);
++	// An empty cell leaves a copy with only the sequence table. The start reads the store before Chord opens it, and a
++	// file there must hold Chord's catalog, so the copy goes: the store's open makes it again, at the cell's number.
++	if (!readState(path).data) {
++		for (const file of [path, `${path}-wal`, `${path}-shm`]) rmSync(file, { force: true });
++	}
 +}
 +
 +/** Marks the store files that `entries` (a restore's or a migration's, below `dataDir`) replaced: each replaces its cell. */
@@ -449,7 +454,7 @@ index 0000000..e0fc9e6
 +	return writes;
 +}
 diff --git a/apps/roam/src/files.ts b/apps/roam/src/files.ts
-index 9b160a5..0efbfc8 100644
+index 9b160a5ad..0efbfc88c 100644
 --- a/apps/roam/src/files.ts
 +++ b/apps/roam/src/files.ts
 @@ -19,6 +19,7 @@ import { flushDir } from "@earendil-works/chord/files";
@@ -483,7 +488,7 @@ index 9b160a5..0efbfc8 100644
  	await rm(staged, { recursive: true, force: true });
  }
 diff --git a/apps/roam/src/migrate/migrate.ts b/apps/roam/src/migrate/migrate.ts
-index fb77645..47df441 100644
+index fb77645a0..47df44157 100644
 --- a/apps/roam/src/migrate/migrate.ts
 +++ b/apps/roam/src/migrate/migrate.ts
 @@ -10,6 +10,7 @@ import { copyFile, lstat, readdir, readlink, rename, rm, symlink } from "node:fs
@@ -504,7 +509,7 @@ index fb77645..47df441 100644
  		await writePrivate(join(copy, COMPLETE), "");
  		const backupDir = `${dataDir}.pre-reset-${stamp(options.now ?? new Date())}`;
 diff --git a/apps/roam/src/server.ts b/apps/roam/src/server.ts
-index a7aa9bd..0e6824f 100644
+index a7aa9bdf2..0e6824f4c 100644
 --- a/apps/roam/src/server.ts
 +++ b/apps/roam/src/server.ts
 @@ -107,6 +107,7 @@ import { Applying } from "./applying.ts";

@@ -1,0 +1,12 @@
+# Pi Roam's device policy (/etc/pi/pi.json, the admin layer): every new session's default location is a scratch
+# folder on the seeded Substrate sandbox, so sessions don't start on This device (the Pi Roam pod) unless someone
+# picks it. Session defaults take no lock in Pi Roam 1.12, so a person may still choose This device.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pi-roam-policy
+  namespace: pi
+data:
+  pi.json: |
+    { "kinds": { "pi.sessions.defaults": {
+        "value": { "location": { "kind": "scratch", "machine": { "thing": "ate.substrate.sandbox" } } } } } }

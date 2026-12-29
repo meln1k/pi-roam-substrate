@@ -66,7 +66,9 @@ still built by its installer (with ko), run from a writable copy of `substrate-s
 scripts/cluster-up.sh       # k3s, registry, images, Substrate, sandbox pool, celld, store app, Pi Roam
 ```
 
-The machine needs only nix (with flakes), docker and sudo; the flake pins everything else, Go included.
+The machine needs only nix (with flakes), docker and sudo; the flake pins everything else, Go included. Under gVisor,
+as in an Amp orb, Nix can't run its build sandbox: set `sandbox = false` in `~/.config/nix/nix.conf`. Nix there also
+fails now and then with "unexpected EOF reading a line"; run the build again and it continues.
 `cluster-up.sh` builds the three images with `scripts/build-images.sh` and deploys them by digest, so running it
 again rolls out a rebuild. Templates can't be updated, so each version
 of the filled-in sandbox template, its image included, gets its own, `pi-sandbox-<hash>`. `cluster-up.sh` makes the
@@ -76,8 +78,32 @@ so **a new sandbox image or template loses the sandboxes' files**.
 With `OPENCODE_API_KEY` set, `cluster-up.sh` stores it in Secret `opencode`, and the Pi gets an OpenCode Go model
 provider from its `models.json`. The key is read from the mounted Secret file for each request, never stored by Pi.
 
-Then port-forward `svc/pi-roam` 8799 and sign in with the URL from `kubectl logs -n pi pi-roam-0`. Set `publicHost`
-in ConfigMap `pi-roam` to the host you open it on. `scripts/deploy-store-app.sh` redeploys only the cell program.
+Then port-forward `svc/pi-roam` 8799 and set `publicHost` in ConfigMap `pi-roam` to the host you open it on.
+`scripts/owner-link.sh` prints an owner sign-in link, at that host; each works once, for 10 minutes. (`pi-roam login
+--link` can't: it asks Pi's supervisor, which the pod doesn't run.) New sessions start on the Substrate sandbox
+(`deploy/pi/pi-roam-policy.yaml`), though a person can still pick This device. `scripts/deploy-store-app.sh` redeploys
+only the cell program.
+
+## On an existing Substrate install
+
+Pi Roam also runs on a k3s cluster whose Substrate is already installed from the orb-provider chart, in namespace
+`pi`, served at a host of its own through Traefik. `cluster-up.sh` doesn't fit there, since it installs k3s and
+Substrate, so the steps are by hand:
+
+1. Build the three images (`nix build path:.#<image>-image`) and push them to the cluster's registry, then deploy them
+   by digest. The ActorTemplate names the registry by its ClusterIP, because atelet pulls over plain HTTP only from a
+   private IP.
+2. Make namespace `pi` and the Secrets `celld-bucket`, `pi-roam-store` and `opencode` as `cluster-up.sh` does.
+3. Apply `deploy/homelab/pi-sandbox-pool.yaml.tmpl`, with `${WORKER_IMAGE}` the gVisor worker image the install
+   already runs. Make atespace `pi-sandboxes`, its access policy and the ActorTemplate with `kubectl ate`, as the
+   install's owner.
+4. Let Pi Roam reach the router: add `spiffe://cluster.local/ns/pi/sa/pi-roam` to atenet-router's allowed SPIFFE IDs,
+   and add a NetworkPolicy in `ate-system` that admits Pi Roam's pod. These change the shared install.
+5. Apply `deploy/pi/celld.yaml.tmpl`, run `scripts/deploy-store-app.sh`, apply `deploy/pi/pi-roam-policy.yaml`, then
+   `deploy/homelab/pi-roam.yaml.tmpl` with `${HOST}` set. That install serves no ClusterTrustBundle or podCertificate
+   volumes, so this manifest gets the pod's certificate from a podcert-agent sidecar instead.
+6. Sign in with `scripts/owner-link.sh` (`KUBECTL` sets the kubectl command, such as one with `sudo` and the k3s
+   kubeconfig).
 
 ## What was tested
 
@@ -96,10 +122,17 @@ in ConfigMap `pi-roam` to the host you open it on. `scripts/deploy-store-app.sh`
 - An agent chat on Claude Haiku 5.5 through OpenCode Go, in a project on the sandbox, ran shell commands as `pi` on
   gVisor's kernel and wrote files there.
 
+On a k3s cluster with an existing Substrate install (the steps above), the e2e test passed 6/6 in the pod. Through
+Traefik in a browser, sign-in worked, the picker listed "Substrate sandbox", and a chat ran `whoami` and `uname` there
+(`pi`, gVisor's kernel) and wrote a file.
+
 ## Gaps
 
 - Search and the backup plugin's uploads still use local files, not cells. A restore works: the stores it brings
   replace their cells.
-- The scripts ran end to end on this orb's existing cluster, never on a fresh machine.
+- The scripts ran end to end on this orb's existing cluster, never on a fresh machine. The existing-install steps
+  have no script.
+- `kubectl ate` reads Substrate's CA from ClusterTrustBundles, which the orb-provider chart doesn't serve; on that
+  install it needs a locally patched client.
 - The node needs disk headroom: below about 15% free, the kubelet evicts Substrate's pods mid-install. Nix's store,
   Docker's build cache and old images fill it; `nix-collect-garbage` and `docker system prune` free it.

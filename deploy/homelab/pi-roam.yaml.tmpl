@@ -1,0 +1,141 @@
+# Pi Roam on a cluster whose Substrate comes from the orb-provider chart (README, "On an existing Substrate install").
+# deploy/pi/pi-roam.yaml.tmpl with three changes. That install serves no ClusterTrustBundle or podCertificate volumes,
+# so the pod's SPIFFE certificate comes from the podcert-agent sidecar, as for the orb provider, and the CA of
+# Substrate's Services from ConfigMap podcert-trust-bundles. ConfigMap pi-roam sets publicHost, and an Ingress serves
+# ${HOST} through Traefik. Keep the rest in step with deploy/pi/pi-roam.yaml.tmpl.
+# Fill in ${IMAGE}, ${SANDBOX_TEMPLATE} and ${HOST}.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pi-roam
+  namespace: pi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pi-roam-models
+  namespace: pi
+data:
+  models.json: |
+    { "providers": { "opencode-go": { "apiKey": "!cat /run/secrets/opencode/OPENCODE_API_KEY" } } }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pi-roam
+  namespace: pi
+data:
+  publicHost: ${HOST}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pi-roam
+  namespace: pi
+spec:
+  serviceName: pi-roam
+  replicas: 1
+  selector: {matchLabels: {app: pi-roam}}
+  template:
+    metadata: {labels: {app: pi-roam}}
+    spec:
+      serviceAccountName: pi-roam
+      initContainers:
+      # Pi refuses a data folder others may write to; a fresh volume is root's and world-writable. The data folder is
+      # made here too: the models.json mount below would otherwise make it as root, and Pi can't write in it.
+      - name: data-owner
+        image: busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        command: [sh, -c, "mkdir -p /var/lib/pi/data && chown 1000:1000 /var/lib/pi /var/lib/pi/data && chmod 0700 /var/lib/pi /var/lib/pi/data"]
+        volumeMounts: [{name: data, mountPath: /var/lib/pi}]
+      # The pod's SPIFFE certificate (spiffe://cluster.local/ns/pi/sa/pi-roam), for atenet-router and ate-api-server.
+      # As Pi Roam's user, so Pi Roam can read the key it writes.
+      - name: podcert-agent
+        image: us-central1-docker.pkg.dev/amp-prod-0/orb-provider/substrate/podcert-agent@sha256:bc45ff6fb3ae07b4006d85d6beb3fadf9ad2ddb8a5d823e1aa45a566a889ef56
+        restartPolicy: Always
+        args: ["--cert=podidentity.podcert.ate.dev/identity=/out/podidentity"]
+        startupProbe:
+          exec: {command: [/ko-app/podcert-agent, --check, "--cert=podidentity.podcert.ate.dev/identity=/out/podidentity"]}
+          periodSeconds: 1
+          failureThreshold: 300
+        resources: {requests: {cpu: 5m, memory: 16Mi}}
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+          readOnlyRootFilesystem: true
+        volumeMounts:
+        - {name: podcert-token, mountPath: /var/run/secrets/podcert.ate.dev, readOnly: true}
+        - {name: podcert-trust, mountPath: /run/podcert-trust, readOnly: true}
+        - {name: podidentity, mountPath: /out/podidentity}
+      containers:
+      - name: pi-roam
+        image: ${IMAGE}
+        env:
+        - {name: PI_ROAM_CELLD_URL, value: "http://celld.pi.svc:8080"}
+        # PI_ROAM_CELLD_DATA_DIR comes from the entrypoint, the data folder it starts Pi on.
+        - {name: PI_ROAM_CELLD_PI, value: pi-roam-0}
+        - {name: PI_SUBSTRATE_TEMPLATE, value: "${SANDBOX_TEMPLATE}"}
+        - name: PI_ROAM_CELLD_TOKEN
+          valueFrom: {secretKeyRef: {name: pi-roam-store, key: STORE_TOKEN}}
+        - name: PI_ROAM_PUBLIC_HOST
+          valueFrom: {configMapKeyRef: {name: pi-roam, key: publicHost, optional: true}}
+        ports: [{containerPort: 8799, name: http}]
+        resources:
+          requests: {cpu: 250m, memory: 1Gi}
+          limits: {memory: 4Gi}
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/pi}
+        - {name: models, mountPath: /var/lib/pi/data/models.json, subPath: models.json, readOnly: true}
+        - {name: opencode, mountPath: /run/secrets/opencode, readOnly: true}
+        - {name: podidentity, mountPath: /run/podidentity.podcert.ate.dev, readOnly: true}
+        - {name: servicedns, mountPath: /run/servicedns.podcert.ate.dev, readOnly: true}
+        # A file, not the folder: a ConfigMap folder holds symlinks into a world-writable one, which Pi refuses.
+        - {name: policy, mountPath: /etc/pi/pi.json, subPath: pi.json, readOnly: true}
+      volumes:
+      - name: policy
+        configMap: {name: pi-roam-policy, defaultMode: 0644}
+      - name: models
+        configMap: {name: pi-roam-models}
+      - name: opencode
+        secret: {secretName: opencode, optional: true}
+      - name: podidentity
+        emptyDir: {medium: Memory}
+      - name: podcert-token
+        projected:
+          sources:
+          - serviceAccountToken: {audience: podcert.ate.dev, expirationSeconds: 3600, path: token}
+      - name: podcert-trust
+        configMap: {name: podcert-trust-bundles}
+      # The CA of Substrate's Service certificates, to verify the router and the API.
+      - name: servicedns
+        configMap:
+          name: podcert-trust-bundles
+          items: [{key: servicedns.podcert.ate.dev-identity.pem, path: trust-bundle.pem}]
+  volumeClaimTemplates:
+  - metadata: {name: data}
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 5Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pi-roam
+  namespace: pi
+spec:
+  selector: {app: pi-roam}
+  ports: [{port: 8799, targetPort: 8799, name: http}]
+---
+# Traefik serves it with the cluster's wildcard certificate.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pi-roam
+  namespace: pi
+spec:
+  rules:
+  - host: ${HOST}
+    http:
+      paths:
+      - {path: /, pathType: Prefix, backend: {service: {name: pi-roam, port: {name: http}}}}

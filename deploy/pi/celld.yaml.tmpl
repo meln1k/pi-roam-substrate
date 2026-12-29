@@ -147,3 +147,16 @@ metadata:
 spec:
   selector: {app: celld}
   ports: [{port: 8080, targetPort: 8080, name: http}]
+---
+# celld and its bucket answer pods of this namespace only (Pi Roam, the celld peers, the bucket's init Job).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: celld
+  namespace: pi
+spec:
+  podSelector:
+    matchExpressions: [{key: app, operator: In, values: [celld, celld-bucket]}]
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{podSelector: {}}]

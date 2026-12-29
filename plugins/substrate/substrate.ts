@@ -5,7 +5,7 @@
 //   first connect from the template of the sandbox's size (over ate-api-server's gRPC API). Each call has a deadline
 //   and ends with the connect's signal.
 // - The sizes: Substrate sizes an actor by its template, so each size is a template of its own, all of one image. A
-//   resize points the actor at the other size's template and suspends it (`placeActor`): it resumes at the new size on
+//   resize suspends the actor and points it at the other size's template (`placeActor`): it resumes at the new size on
 //   the next connect, with its durable files and without its running programs (Substrate restores a memory snapshot
 //   only under the template it was taken under).
 // - The stream: TLS to atenet-router's CONNECT listener with the pod's SPIFFE certificate, `CONNECT <actor>:80` (the
@@ -198,7 +198,7 @@ const count = (message: Map<number, (Uint8Array | number)[]>, number: number) =>
 /** `ObjectRef { atespace = 1; name = 2 }` (`ResourceMetadata` starts with the same two fields). */
 const ref = (atespace: string, name: string): Uint8Array => concat(field(1, atespace), field(2, name));
 
-const GRPC = { OK: 0, NOT_FOUND: 5, ALREADY_EXISTS: 6, FAILED_PRECONDITION: 9 } as const;
+const GRPC = { OK: 0, NOT_FOUND: 5, ALREADY_EXISTS: 6, FAILED_PRECONDITION: 9, ABORTED: 10 } as const;
 
 /** How long one call to the API may take. */
 const CALL_MS = 15_000;
@@ -300,8 +300,10 @@ export async function readActor(
 }
 
 /**
- * Puts actor `actor` on `template`: made from it when missing; else, on another template, moved to this one and
- * suspended, so it resumes on it at the next connect (an update takes effect at a resume).
+ * Puts actor `actor` on `template`: made from it when missing; else, on another template, suspended and moved to this
+ * one (Substrate changes only a suspended actor's template), so it resumes on it at the next connect. Something can
+ * resume the actor between the two (a connection reconnecting through the router) or move it first (another connect
+ * placing it): each try reads the actor again, and a few tries settle it.
  */
 export async function placeActor(
 	config: SubstrateConfig,
@@ -309,25 +311,36 @@ export async function placeActor(
 	template: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const current = await readActor(config, actor, signal);
-	if (current === undefined) return ensureActor(config, actor, template, signal);
-	if (current.template === template) return;
-	// Update replaces the whole actor; the ones made here set nothing past their template.
-	const metadata = concat(ref(config.atespace, actor), field(3, current.uid), varintField(4, current.version));
-	const updated = await call(
-		config,
-		"UpdateActor",
-		field(1, concat(field(1, metadata), field(2, ref(config.atespace, template)))),
-		signal,
-	);
-	if (updated.code !== GRPC.OK) {
-		throw new Error(`substrate: UpdateActor ${actor} to ${template}: ${updated.code} ${updated.text}`);
+	let refused = "";
+	for (let attempt = 0; attempt < 5; attempt++) {
+		if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+		const current = await readActor(config, actor, signal);
+		if (current === undefined) return ensureActor(config, actor, template, signal);
+		if (current.template === template) return;
+		// A suspended actor answers FAILED_PRECONDITION.
+		const suspended = await call(config, "SuspendActor", field(1, ref(config.atespace, actor)), signal);
+		if (suspended.code !== GRPC.OK && suspended.code !== GRPC.FAILED_PRECONDITION) {
+			throw new Error(`substrate: SuspendActor ${actor}: ${suspended.code} ${suspended.text}`);
+		}
+		// The suspend changed the actor's version: the update names the one after it.
+		const after = await readActor(config, actor, signal);
+		if (after === undefined) return ensureActor(config, actor, template, signal);
+		if (after.template === template) return;
+		// Update replaces the whole actor; the ones made here set nothing past their template.
+		const metadata = concat(ref(config.atespace, actor), field(3, after.uid), varintField(4, after.version));
+		const updated = await call(
+			config,
+			"UpdateActor",
+			field(1, concat(field(1, metadata), field(2, ref(config.atespace, template)))),
+			signal,
+		);
+		if (updated.code === GRPC.OK) return;
+		if (updated.code !== GRPC.FAILED_PRECONDITION && updated.code !== GRPC.ABORTED) {
+			throw new Error(`substrate: UpdateActor ${actor} to ${template}: ${updated.code} ${updated.text}`);
+		}
+		refused = `${updated.code} ${updated.text}`;
 	}
-	// A suspended actor answers FAILED_PRECONDITION: it resumes on the new template anyway.
-	const suspended = await call(config, "SuspendActor", field(1, ref(config.atespace, actor)), signal);
-	if (suspended.code !== GRPC.OK && suspended.code !== GRPC.FAILED_PRECONDITION) {
-		throw new Error(`substrate: SuspendActor ${actor}: ${suspended.code} ${suspended.text}`);
-	}
+	throw new Error(`substrate: UpdateActor ${actor} to ${template} kept being refused: ${refused}`);
 }
 
 /** Whether actor `actor` exists. */

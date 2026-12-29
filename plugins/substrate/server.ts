@@ -3,7 +3,14 @@
 // actor on its size's template (made at the first connect). A resize stores the size, moves the actor and reconnects.
 // Deleting the thing deletes its actor and with it the sandbox's files.
 
-import { type Context, constant, contribute, defineFacet, type Reference } from "@earendil-works/pi-roam/v1";
+import {
+	BACKGROUND_CONTEXT,
+	type Context,
+	constant,
+	contribute,
+	defineFacet,
+	type Reference,
+} from "@earendil-works/pi-roam/v1";
 import {
 	Connection,
 	connectionFetch,
@@ -44,12 +51,15 @@ async function connectSandbox(
 	sizes: Reference<typeof SandboxSizes> | undefined,
 ): Promise<MachineConnection> {
 	const config = substrateConfig();
-	// Read at each connect: a resize reconnects, so a connection never outlives the size it was made for.
-	const size = sizes === undefined ? undefined : sizeOf(config, (await sizes.sizes.get(machine, context))?.size);
+	// The size is read at each of the connection's opens, its reconnects too: one opened during a resize must place the
+	// actor on the new size, never move it back to the size the connection began with.
 	const prepare =
-		size === undefined
+		sizes === undefined
 			? undefined
-			: (actor: string, signal: AbortSignal) => placeActor(config, actor, size.template, signal);
+			: async (actor: string, signal: AbortSignal) => {
+					const stored = await sizes.sizes.get(machine, BACKGROUND_CONTEXT);
+					await placeActor(config, actor, sizeOf(config, stored?.size).template, signal);
+				};
 	const connection = new Connection({ transport: sandboxTransport(config, machine, prepare) });
 	try {
 		const info = await connection.info(context.abortSignal);
@@ -96,9 +106,16 @@ export default defineFacet((host) => {
 				setSize: async ({ size }, ctx) => {
 					const chosen = config.sizes.find((each) => each.name === size);
 					if (chosen === undefined) throw new Error(`substrate: no sandbox size ${size}`);
-					// The actor moves before the size is stored: a failed move leaves the sandbox as it was, and saying so.
-					await placeActor(config, actorOf(thing), chosen.template, ctx.abortSignal);
+					// Stored first, so a connection reopening while the actor moves places it on the new size too; a failed
+					// move puts the old size back and says so.
+					const before = (await store.sizes.get(thing, ctx))?.size ?? "";
 					await store.set({ thing, size }, ctx);
+					try {
+						await placeActor(config, actorOf(thing), chosen.template, ctx.abortSignal);
+					} catch (error) {
+						await store.set({ thing, size: before }, ctx);
+						throw error;
+					}
 					await reconnectMachine(thing, ctx);
 					return null;
 				},

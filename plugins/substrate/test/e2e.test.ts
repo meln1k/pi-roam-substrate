@@ -58,7 +58,7 @@ async function output(env: ExecutionEnv, command: readonly string[]): Promise<st
 
 const KIT_MACHINE = `kit-${Date.now()}` as MachineId;
 if (SKIP === false) {
-	machineConnectorCases("Substrate sandbox", async () => ({ connector: sandboxConnector, machine: KIT_MACHINE }));
+	machineConnectorCases("Substrate sandbox", async () => ({ connector: sandboxConnector(), machine: KIT_MACHINE }));
 	after(() => deleteActor(substrateConfig(), actorOf(KIT_MACHINE)));
 }
 

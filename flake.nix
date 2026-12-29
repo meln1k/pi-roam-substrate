@@ -184,9 +184,9 @@
           pi-env-bridge
           pi-roam
           ;
-        # For bundling celld-store/ (scripts/deploy-store-app.sh), and for running Substrate's installer
-        # (scripts/cluster-up.sh).
-        inherit (pkgs) esbuild go;
+        # For bundling celld-store/ (scripts/deploy-store-app.sh), and for scripts/cluster-up.sh: Go runs Substrate's
+        # installer, and ip makes the node's network.
+        inherit (pkgs) esbuild go iproute2;
 
         # Pi Roam with the Substrate plugin; runs as node (1000), its data on the volume at /var/lib/pi.
         pi-roam-image = pkgs.dockerTools.buildLayeredImage {

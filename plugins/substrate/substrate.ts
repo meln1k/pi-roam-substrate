@@ -1,9 +1,13 @@
 // How Pi Roam reaches a Substrate sandbox, shared by the server and the session workers (both run in the Pi Roam pod,
 // with its pod certificate mounted). Imports Node and no Pi Roam value, so either facet can use it.
 //
-// - The actor: one per sandbox thing, named from the thing's id (`actorOf`), in the configured atespace, made from the
-//   configured template at its first connect (`ensureActor`, over ate-api-server's gRPC API). Each call has a deadline
+// - The actor: one per sandbox thing, named from the thing's id (`actorOf`), in the configured atespace, made at its
+//   first connect from the template of the sandbox's size (over ate-api-server's gRPC API). Each call has a deadline
 //   and ends with the connect's signal.
+// - The sizes: Substrate sizes an actor by its template, so each size is a template of its own, all of one image. A
+//   resize points the actor at the other size's template and suspends it (`placeActor`): it resumes at the new size on
+//   the next connect, with its durable files and without its running programs (Substrate restores a memory snapshot
+//   only under the template it was taken under).
 // - The stream: TLS to atenet-router's CONNECT listener with the pod's SPIFFE certificate, `CONNECT <actor>:80` (the
 //   router resumes a suspended actor), then `GET /pi-env` with pi-env's token, which the actor's bridge upgrades. The
 //   router carries only HTTP through its tunnels but forwards an upgraded stream as opaque bytes, so what follows the
@@ -14,10 +18,19 @@ import { readFileSync } from "node:fs";
 import { constants as http2, connect as http2Connect } from "node:http2";
 import { type ConnectionOptions, type TLSSocket, connect as tlsConnect } from "node:tls";
 
+/** A sandbox size: its name, its actor template, and the CPU and memory that template gives (unknown: not shown). */
+export type SandboxSize = {
+	readonly name: string;
+	readonly template: string;
+	readonly cpuMillicores?: number;
+	readonly memoryBytes?: number;
+};
+
 /** Where Substrate is and how to reach it, from the server's environment. */
 export type SubstrateConfig = {
 	readonly atespace: string;
-	readonly template: string;
+	/** The sizes offered, the default first. */
+	readonly sizes: readonly SandboxSize[];
 	readonly port: number;
 	readonly router: string;
 	readonly api: string;
@@ -25,18 +38,49 @@ export type SubstrateConfig = {
 	readonly trust: string;
 };
 
-/** The configuration: `PI_SUBSTRATE_*` variables, else the defaults of a Pi Roam pod next to Substrate. */
+/**
+ * The configuration: `PI_SUBSTRATE_*` variables, else the defaults of a Pi Roam pod next to Substrate. The sizes are
+ * `PI_SUBSTRATE_SIZES`, a JSON list of `SandboxSize`s; without it, one size of `PI_SUBSTRATE_TEMPLATE`.
+ */
 export function substrateConfig(): SubstrateConfig {
 	const env = process.env;
 	return {
 		atespace: env.PI_SUBSTRATE_ATESPACE ?? "pi-sandboxes",
-		template: env.PI_SUBSTRATE_TEMPLATE ?? "pi-sandbox",
+		sizes: sizesOf(env.PI_SUBSTRATE_SIZES, env.PI_SUBSTRATE_TEMPLATE ?? "pi-sandbox"),
 		port: Number(env.PI_SUBSTRATE_PORT ?? 80),
 		router: env.PI_SUBSTRATE_ROUTER ?? "atenet-router.ate-system.svc:8444",
 		api: env.PI_SUBSTRATE_API ?? "api.ate-system.svc:443",
 		credentials: env.PI_SUBSTRATE_CREDENTIALS ?? "/run/podidentity.podcert.ate.dev/credential-bundle.pem",
 		trust: env.PI_SUBSTRATE_TRUST ?? "/run/servicedns.podcert.ate.dev/trust-bundle.pem",
 	};
+}
+
+function sizesOf(text: string | undefined, template: string): SandboxSize[] {
+	if (text === undefined || text === "") return [{ name: "standard", template }];
+	const sizes: unknown = JSON.parse(text);
+	const valid = (size: unknown): size is SandboxSize => {
+		const s = size as Record<string, unknown>;
+		const positive = (v: unknown) => v === undefined || (Number.isSafeInteger(v) && (v as number) > 0);
+		return (
+			typeof s?.name === "string" &&
+			s.name !== "" &&
+			typeof s.template === "string" &&
+			s.template !== "" &&
+			positive(s.cpuMillicores) &&
+			positive(s.memoryBytes)
+		);
+	};
+	if (!Array.isArray(sizes) || sizes.length === 0 || !sizes.every(valid)) {
+		throw new Error("substrate: PI_SUBSTRATE_SIZES is not a list of {name, template, cpuMillicores?, memoryBytes?}");
+	}
+	if (new Set(sizes.map((s) => s.name)).size !== sizes.length)
+		throw new Error("substrate: PI_SUBSTRATE_SIZES repeats a name");
+	return sizes;
+}
+
+/** The size named `name`; the default for none, or for a size no longer offered. */
+export function sizeOf(config: SubstrateConfig, name: string | undefined): SandboxSize {
+	return config.sizes.find((size) => size.name === name) ?? config.sizes[0]!;
 }
 
 /** The actor of sandbox `machine`: a DNS label, the same on the server and every worker. */
@@ -91,10 +135,70 @@ function field(number: number, value: string | Uint8Array): Uint8Array {
 
 const concat = (...parts: Uint8Array[]): Uint8Array => Uint8Array.from(parts.flatMap((p) => [...p]));
 
+/** A varint field. */
+function varintField(number: number, value: number): Uint8Array {
+	return Uint8Array.from([...varint(number << 3), ...varint(value)]);
+}
+
+/** The fields of a message: each field number's values, a length-delimited one as bytes, a varint as a number. */
+function fields(bytes: Uint8Array): Map<number, (Uint8Array | number)[]> {
+	const found = new Map<number, (Uint8Array | number)[]>();
+	let at = 0;
+	const readVarint = (): number => {
+		let value = 0;
+		for (let shift = 1; ; shift *= 128) {
+			if (at >= bytes.length) throw new Error("substrate: a truncated answer");
+			const byte = bytes[at++]!;
+			value += (byte & 0x7f) * shift;
+			if (byte < 0x80) return value;
+		}
+	};
+	const take = (length: number): Uint8Array => {
+		const taken = bytes.subarray(at, at + length);
+		at += length;
+		return taken;
+	};
+	const readValue = (wire: number): Uint8Array | number => {
+		switch (wire) {
+			case 0:
+				return readVarint();
+			case 1:
+				return take(8);
+			case 2:
+				return take(readVarint());
+			case 5:
+				return take(4);
+			default:
+				throw new Error(`substrate: an answer with wire type ${wire}`);
+		}
+	};
+	while (at < bytes.length) {
+		const key = readVarint();
+		const number = Math.floor(key / 8);
+		const value = readValue(key & 7);
+		found.set(number, [...(found.get(number) ?? []), value]);
+	}
+	return found;
+}
+
+/** Field `number`'s first value of `message`, as a message, a string or a number. */
+const sub = (message: Map<number, (Uint8Array | number)[]>, number: number) => {
+	const value = message.get(number)?.[0];
+	return value instanceof Uint8Array ? fields(value) : new Map<number, (Uint8Array | number)[]>();
+};
+const text = (message: Map<number, (Uint8Array | number)[]>, number: number) => {
+	const value = message.get(number)?.[0];
+	return value instanceof Uint8Array ? new TextDecoder().decode(value) : "";
+};
+const count = (message: Map<number, (Uint8Array | number)[]>, number: number) => {
+	const value = message.get(number)?.[0];
+	return typeof value === "number" ? value : 0;
+};
+
 /** `ObjectRef { atespace = 1; name = 2 }` (`ResourceMetadata` starts with the same two fields). */
 const ref = (atespace: string, name: string): Uint8Array => concat(field(1, atespace), field(2, name));
 
-const GRPC = { OK: 0, NOT_FOUND: 5, ALREADY_EXISTS: 6 } as const;
+const GRPC = { OK: 0, NOT_FOUND: 5, ALREADY_EXISTS: 6, FAILED_PRECONDITION: 9 } as const;
 
 /** How long one call to the API may take. */
 const CALL_MS = 15_000;
@@ -109,13 +213,13 @@ function grpcMessage(value: unknown): string {
 	}
 }
 
-/** Calls `Control/<method>` with `message`; its gRPC status and message. Ends at `signal` or after `CALL_MS`. */
+/** Calls `Control/<method>` with `message`; its gRPC status, message and answer. Ends at `signal` or after `CALL_MS`. */
 async function call(
 	config: SubstrateConfig,
 	method: string,
 	message: Uint8Array,
 	signal?: AbortSignal,
-): Promise<{ code: number; text: string }> {
+): Promise<{ code: number; text: string; body: Uint8Array }> {
 	const deadline = AbortSignal.timeout(CALL_MS);
 	const ended = signal === undefined ? deadline : AbortSignal.any([signal, deadline]);
 	ended.throwIfAborted();
@@ -146,11 +250,14 @@ async function call(
 			stream.on("trailers", (t) => {
 				headers = { ...headers, ...t };
 			});
-			stream.on("data", () => {});
+			const chunks: Buffer[] = [];
+			stream.on("data", (chunk: Buffer) => chunks.push(chunk));
 			stream.on("error", reject);
 			stream.on("end", () => {
 				const code = Number(headers["grpc-status"] ?? -1);
-				resolve({ code, text: grpcMessage(headers["grpc-message"]) });
+				// One gRPC frame: a flag byte, a 4-byte length, the message.
+				const body = Buffer.concat(chunks).subarray(5);
+				resolve({ code, text: grpcMessage(headers["grpc-message"]), body });
 			});
 			stream.end(frame);
 		});
@@ -160,16 +267,66 @@ async function call(
 	}
 }
 
-/** Makes actor `actor` from the configured template unless it exists (one call: an existing one answers ALREADY_EXISTS). */
-export async function ensureActor(config: SubstrateConfig, actor: string, signal?: AbortSignal): Promise<void> {
+/** Makes actor `actor` from `template` unless it exists (one call: an existing one answers ALREADY_EXISTS). */
+export async function ensureActor(
+	config: SubstrateConfig,
+	actor: string,
+	template: string,
+	signal?: AbortSignal,
+): Promise<void> {
 	const made = await call(
 		config,
 		"CreateActor",
-		field(1, concat(field(1, ref(config.atespace, actor)), field(2, ref(config.atespace, config.template)))),
+		field(1, concat(field(1, ref(config.atespace, actor)), field(2, ref(config.atespace, template)))),
 		signal,
 	);
 	if (made.code !== GRPC.OK && made.code !== GRPC.ALREADY_EXISTS) {
-		throw new Error(`substrate: CreateActor ${actor} from ${config.template}: ${made.code} ${made.text}`);
+		throw new Error(`substrate: CreateActor ${actor} from ${template}: ${made.code} ${made.text}`);
+	}
+}
+
+/** Actor `actor`'s template and the uid and version an update names; undefined when there is none. */
+export async function readActor(
+	config: SubstrateConfig,
+	actor: string,
+	signal?: AbortSignal,
+): Promise<{ template: string; uid: string; version: number } | undefined> {
+	const got = await call(config, "GetActor", field(1, ref(config.atespace, actor)), signal);
+	if (got.code === GRPC.NOT_FOUND) return undefined;
+	if (got.code !== GRPC.OK) throw new Error(`substrate: GetActor ${actor}: ${got.code} ${got.text}`);
+	const found = fields(got.body);
+	const metadata = sub(found, 1);
+	return { template: text(sub(found, 2), 2), uid: text(metadata, 3), version: count(metadata, 4) };
+}
+
+/**
+ * Puts actor `actor` on `template`: made from it when missing; else, on another template, moved to this one and
+ * suspended, so it resumes on it at the next connect (an update takes effect at a resume).
+ */
+export async function placeActor(
+	config: SubstrateConfig,
+	actor: string,
+	template: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const current = await readActor(config, actor, signal);
+	if (current === undefined) return ensureActor(config, actor, template, signal);
+	if (current.template === template) return;
+	// Update replaces the whole actor; the ones made here set nothing past their template.
+	const metadata = concat(ref(config.atespace, actor), field(3, current.uid), varintField(4, current.version));
+	const updated = await call(
+		config,
+		"UpdateActor",
+		field(1, concat(field(1, metadata), field(2, ref(config.atespace, template)))),
+		signal,
+	);
+	if (updated.code !== GRPC.OK) {
+		throw new Error(`substrate: UpdateActor ${actor} to ${template}: ${updated.code} ${updated.text}`);
+	}
+	// A suspended actor answers FAILED_PRECONDITION: it resumes on the new template anyway.
+	const suspended = await call(config, "SuspendActor", field(1, ref(config.atespace, actor)), signal);
+	if (suspended.code !== GRPC.OK && suspended.code !== GRPC.FAILED_PRECONDITION) {
+		throw new Error(`substrate: SuspendActor ${actor}: ${suspended.code} ${suspended.text}`);
 	}
 }
 
@@ -283,13 +440,18 @@ type TransportEvents = {
 };
 
 /**
- * pi-env's `transport` for sandbox `machine`: the actor made if missing, a stream to a daemon in it through the router,
- * then the daemon's bytes both ways.
+ * pi-env's `transport` for sandbox `machine`: the actor made from `template` if missing (the server's places it on its
+ * size's template), a stream to a daemon in it through the router, then the daemon's bytes both ways.
  */
-export function sandboxTransport(config: SubstrateConfig, machine: string) {
+export function sandboxTransport(
+	config: SubstrateConfig,
+	machine: string,
+	prepare: (actor: string, signal: AbortSignal) => Promise<void> = (actor, signal) =>
+		ensureActor(config, actor, config.sizes[0]!.template, signal),
+) {
 	const actor = actorOf(machine);
 	return async (token: string, events: TransportEvents, signal: AbortSignal) => {
-		await ensureActor(config, actor, signal);
+		await prepare(actor, signal);
 		const { socket, rest } = await openTunnel(config, actor, token, signal);
 		let ended = false;
 		const end = (reason: string) => {

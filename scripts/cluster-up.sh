@@ -17,8 +17,10 @@ SUBSTRATE_SRC="${SUBSTRATE_SRC:-$BUILD/substrate}"
 NODE_IP=10.200.0.1
 K3S_VERSION=v1.37.4+k3s1
 REGISTRY_IMAGE=registry@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586
-# Go runs Substrate's installer; the flake pins it, so a machine needs only nix and docker.
+# Go runs Substrate's installer and ip makes the node's network; the flake pins both, so a machine needs only nix and
+# docker. ip is named by its path, because sudo doesn't keep PATH.
 export PATH="$(nix build "path:$ROOT#go" --no-link --print-out-paths)/bin:$HOME/go/bin:$PATH"
+IP="$(nix build "path:$ROOT#iproute2^out" --no-link --print-out-paths)/bin/ip"
 mkdir -p "$BUILD"
 
 step() { printf '\n== %s\n' "$*"; }
@@ -57,10 +59,10 @@ await() {
 }
 
 step "k3s and the registry"
-ip link show dummy0 >/dev/null 2>&1 || sudo ip link add dummy0 type dummy
-if ! ip addr show dummy0 | grep -q "$NODE_IP"; then
-	sudo ip link set dummy0 up
-	sudo ip addr add "$NODE_IP/24" dev dummy0
+"$IP" link show dummy0 >/dev/null 2>&1 || sudo "$IP" link add dummy0 type dummy
+if ! "$IP" addr show dummy0 | grep -q "$NODE_IP"; then
+	sudo "$IP" link set dummy0 up
+	sudo "$IP" addr add "$NODE_IP/24" dev dummy0
 fi
 sudo sysctl -q net.ipv4.conf.all.proxy_arp=1 net.ipv4.neigh.default.gc_thresh3=32768
 if ! command -v k3s >/dev/null; then
@@ -121,25 +123,43 @@ if current=$(kubectl ate get access-policy -a pi-sandboxes -o json 2>/dev/null);
 else
 	kubectl ate create access-policy -a pi-sandboxes -f "$policy"
 fi
-# Templates can't be updated, so each version of the filled-in template (its sandbox image included) has its own,
-# named by its hash. The new one is made first; then the actors of older ones go (their files with them; each sandbox
-# makes a new actor at its next connect) and so do the older templates. Pi Roam's pod names the template
-# (PI_SUBSTRATE_TEMPLATE).
-sed "s#\${IMAGE}#localhost:5001/pi-sandbox@$(digest pi-sandbox)#" "$ROOT/deploy/substrate/pi-sandbox-template.yaml.tmpl" \
-	>"$BUILD/pi-sandbox-template.yaml"
-template="pi-sandbox-$(sha256sum "$BUILD/pi-sandbox-template.yaml" | cut -c1-12)"
-sed -i "s#\${NAME}#$template#" "$BUILD/pi-sandbox-template.yaml"
+# The sandbox sizes, each an ActorTemplate of its own (Substrate sizes an actor by its template): name, CPU in
+# thousandths, memory in bytes. The first is the default. The WorkerPool's limits must hold the largest.
+SIZES=(
+	"small 1000 1073741824"
+	"medium 2000 4294967296"
+	"large 4000 8589934592"
+)
+# Templates can't be updated, so each version of each size's filled-in template (its sandbox image included) has its
+# own, named by its hash. The new ones are made first; then the actors of older ones go (their files with them; each
+# sandbox makes a new actor at its next connect) and so do the older templates. Pi Roam's pod gets the sizes as JSON
+# (PI_SUBSTRATE_SIZES).
+sandbox_image="localhost:5001/pi-sandbox@$(digest pi-sandbox)"
 templates=$(kubectl ate get actor-template -a pi-sandboxes -o json)
-if ! jq -e --arg t "$template" '.actorTemplates[]? | select(.metadata.name == $t)' <<<"$templates" >/dev/null; then
-	kubectl ate create actor-template -f "$BUILD/pi-sandbox-template.yaml"
-fi
+current=()
+sizes_json="[]"
+for size in "${SIZES[@]}"; do
+	read -r name cpu memory <<<"$size"
+	file="$BUILD/pi-sandbox-template-$name.yaml"
+	sed -e "s#\${IMAGE}#$sandbox_image#" -e "s#\${CPU_MILLICORES}#$cpu#" -e "s#\${MEMORY_BYTES}#$memory#" \
+		"$ROOT/deploy/substrate/pi-sandbox-template.yaml.tmpl" >"$file"
+	template="pi-sandbox-$(sha256sum "$file" | cut -c1-12)"
+	sed -i "s#\${NAME}#$template#" "$file"
+	if ! jq -e --arg t "$template" '.actorTemplates[]? | select(.metadata.name == $t)' <<<"$templates" >/dev/null; then
+		kubectl ate create actor-template -f "$file"
+	fi
+	current+=("$template")
+	sizes_json=$(jq -c --arg n "$name" --arg t "$template" --argjson c "$cpu" --argjson m "$memory" \
+		'. + [{name: $n, template: $t, cpuMillicores: $c, memoryBytes: $m}]' <<<"$sizes_json")
+done
+keep=$(printf '%s\n' "${current[@]}" | jq -R . | jq -sc .)
 actors=$(kubectl ate get actors -a pi-sandboxes -o json)
-for actor in $(jq -r --arg t "$template" '.actors[]? | select(.actorTemplate.name != $t) | .metadata.name |
-	select(test("^pi-[0-9a-f]{24}$"))' <<<"$actors"); do
+for actor in $(jq -r --argjson keep "$keep" '.actors[]? | select(.actorTemplate.name as $t | $keep | index($t) | not) |
+	.metadata.name | select(test("^pi-[0-9a-f]{24}$"))' <<<"$actors"); do
 	kubectl ate delete actor "$actor" -a pi-sandboxes
 done
-for old in $(jq -r --arg t "$template" '.actorTemplates[]?.metadata.name | select(test("^pi-sandbox(-[0-9a-f]{12})?$")) |
-	select(. != $t)' <<<"$templates"); do
+for old in $(jq -r --argjson keep "$keep" '.actorTemplates[]?.metadata.name | select(test("^pi-sandbox(-[0-9a-f]{12})?$")) |
+	select(. as $t | $keep | index($t) | not)' <<<"$templates"); do
 	kubectl ate delete actor-template "$old" -a pi-sandboxes
 done
 
@@ -166,7 +186,7 @@ kubectl -n pi wait --for=condition=complete job/celld-bucket-init --timeout=180s
 kubectl -n pi rollout status statefulset/celld --timeout=180s
 kubectl apply -f "$ROOT/deploy/pi/pi-roam-policy.yaml"
 # A new template or image changes the pod spec, so the Pi restarts onto it.
-sed -e "s#\${IMAGE}#localhost:5001/pi-roam@$pi_roam#" -e "s#\${SANDBOX_TEMPLATE}#$template#" \
+sed -e "s#\${IMAGE}#localhost:5001/pi-roam@$pi_roam#" -e "s#\${SANDBOX_SIZES}#$sizes_json#" \
 	"$ROOT/deploy/pi/pi-roam.yaml.tmpl" | kubectl apply -f -
 kubectl -n pi rollout status statefulset/pi-roam --timeout=300s
 "$ROOT/scripts/owner-link.sh" || true

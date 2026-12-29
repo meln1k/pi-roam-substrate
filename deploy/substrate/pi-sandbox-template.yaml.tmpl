@@ -1,5 +1,6 @@
-# ActorTemplate (protojson ateapi.ActorTemplate) for Pi Roam's sandboxes; scripts/cluster-up.sh fills in ${IMAGE}, the
-# pushed pi-sandbox image by digest, and ${NAME}, a name of the filled-in template's hash (templates can't be updated).
+# ActorTemplate (protojson ateapi.ActorTemplate) for one size of Pi Roam's sandboxes; scripts/cluster-up.sh fills in
+# ${IMAGE}, the pushed pi-sandbox image by digest, the size's ${CPU_MILLICORES} and ${MEMORY_BYTES}, and ${NAME}, a name
+# of the filled-in template's hash (templates can't be updated).
 # The image's entrypoint is the bridge, which answers the wakeup probe and upgrades `GET /pi-env` to pi-env on port 80;
 # /home/pi is durable.
 metadata:
@@ -28,8 +29,8 @@ containers:
     mountPath: /home/pi
 resources:
   limits:
-    cpuMillicores: 1000
-    memoryBytes: 805306368 # 768Mi
+    cpuMillicores: ${CPU_MILLICORES}
+    memoryBytes: ${MEMORY_BYTES}
 snapshotConfig:
   # Memory too: a suspended sandbox resumes with its kept terminals and their programs still running.
   preferredFidelity: SNAPSHOT_FIDELITY_MEMORY

@@ -3,7 +3,7 @@
 # plugin builds, logs. It runs as ServiceAccount pi-roam, whose SPIFFE ID (spiffe://cluster.local/ns/pi/sa/pi-roam) the
 # router admits and the pi-sandboxes atespace's access policy makes an editor. Secret `pi-roam-store` (STORE_TOKEN) is
 # made by scripts/cluster-up.sh, which also fills in ${IMAGE} (the pushed pi-roam image by digest) and
-# ${SANDBOX_TEMPLATE} (the ActorTemplate of the current sandbox image). Secret `opencode` (OPENCODE_API_KEY), when present, gives this Pi the OpenCode Go model
+# ${SANDBOX_SIZES} (the sandbox sizes as JSON, each with the ActorTemplate of the current sandbox image at that size). Secret `opencode` (OPENCODE_API_KEY), when present, gives this Pi the OpenCode Go model
 # provider that models.json declares. Its key is read from the mounted file for each request and never stored ("$NAME"
 # would not do: Pi Roam reads those from a fresh login shell, which doesn't see the pod's environment).
 apiVersion: v1
@@ -48,7 +48,7 @@ spec:
         - {name: PI_ROAM_CELLD_URL, value: "http://celld.pi.svc:8080"}
         # PI_ROAM_CELLD_DATA_DIR comes from the entrypoint, the data folder it starts Pi on.
         - {name: PI_ROAM_CELLD_PI, value: pi-roam-0}
-        - {name: PI_SUBSTRATE_TEMPLATE, value: "${SANDBOX_TEMPLATE}"}
+        - {name: PI_SUBSTRATE_SIZES, value: '${SANDBOX_SIZES}'}
         - name: PI_ROAM_CELLD_TOKEN
           valueFrom: {secretKeyRef: {name: pi-roam-store, key: STORE_TOKEN}}
         - name: PI_ROAM_PUBLIC_HOST

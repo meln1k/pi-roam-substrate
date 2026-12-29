@@ -14,17 +14,20 @@ metadata:
   labels:
     workload: pi-sandbox
 spec:
-  # Three workers, one running actor each: a sandbox in use plus the two the end-to-end test runs at once. A sandbox that
-  # finds no free worker fails to resume ("no worker has room"); idle ones suspend and free theirs.
+  # Three workers, each big enough for the largest sandbox size (scripts/cluster-up.sh, SIZES) and holding as many
+  # running sandboxes as fit its limits. A sandbox that finds no worker with room fails to resume ("no worker has
+  # room"); idle ones suspend and free theirs.
   replicas: 3
   workerImage: ${WORKER_IMAGE}
   sandboxClasses:
   - name: gvisor
   template:
     resources:
+      # Substrate books actors against these limits, and the worker keeps 64Mi of the memory for itself: the large size
+      # (4 CPU, 8Gi) fits once. Requests stay low, so idle workers don't hold a node's memory.
       limits:
-        cpu: "1"
-        memory: 1Gi
+        cpu: "4"
+        memory: 8256Mi
       requests:
         cpu: 250m
         memory: 1Gi

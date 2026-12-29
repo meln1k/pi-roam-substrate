@@ -3,7 +3,7 @@
 # so the pod's SPIFFE certificate comes from the podcert-agent sidecar, as for the orb provider, and the CA of
 # Substrate's Services from ConfigMap podcert-trust-bundles. ConfigMap pi-roam sets publicHost, and an Ingress serves
 # ${HOST} through Traefik. Keep the rest in step with deploy/pi/pi-roam.yaml.tmpl.
-# Fill in ${IMAGE}, ${SANDBOX_TEMPLATE} and ${HOST}.
+# Fill in ${IMAGE}, ${SANDBOX_SIZES} and ${HOST}.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -75,7 +75,7 @@ spec:
         - {name: PI_ROAM_CELLD_URL, value: "http://celld.pi.svc:8080"}
         # PI_ROAM_CELLD_DATA_DIR comes from the entrypoint, the data folder it starts Pi on.
         - {name: PI_ROAM_CELLD_PI, value: pi-roam-0}
-        - {name: PI_SUBSTRATE_TEMPLATE, value: "${SANDBOX_TEMPLATE}"}
+        - {name: PI_SUBSTRATE_SIZES, value: '${SANDBOX_SIZES}'}
         - name: PI_ROAM_CELLD_TOKEN
           valueFrom: {secretKeyRef: {name: pi-roam-store, key: STORE_TOKEN}}
         - name: PI_ROAM_PUBLIC_HOST

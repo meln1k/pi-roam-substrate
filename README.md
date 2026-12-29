@@ -69,6 +69,8 @@ scripts/cluster-up.sh       # k3s, registry, images, Substrate, sandbox pool, ce
 The machine needs only nix (with flakes), docker and sudo; the flake pins everything else, Go included. Under gVisor,
 as in an Amp orb, Nix can't run its build sandbox: set `sandbox = false` in `~/.config/nix/nix.conf`. Nix there also
 fails now and then with "unexpected EOF reading a line"; run the build again and it continues.
+`cluster-up.sh` itself needs a real Linux kernel: an orb whose whole machine runs in gVisor can't make the network
+interfaces k3s needs (`RTNETLINK answers: Operation not supported`). Build the images there and deploy elsewhere.
 `cluster-up.sh` builds the three images with `scripts/build-images.sh` and deploys them by digest, so running it
 again rolls out a rebuild. Templates can't be updated, so each version
 of the filled-in sandbox template, its image included, gets its own, `pi-sandbox-<hash>`. `cluster-up.sh` makes the
@@ -95,12 +97,13 @@ Substrate, so the steps are by hand:
    private IP.
 2. Make namespace `pi` and the Secrets `celld-bucket`, `pi-roam-store` and `opencode` as `cluster-up.sh` does.
 3. Apply `deploy/homelab/pi-sandbox-pool.yaml.tmpl`, with `${WORKER_IMAGE}` the gVisor worker image the install
-   already runs. Make atespace `pi-sandboxes`, its access policy and the ActorTemplate with `kubectl ate`, as the
-   install's owner.
+   already runs. Make atespace `pi-sandboxes`, its access policy and one ActorTemplate per sandbox size (the `SIZES`
+   in `cluster-up.sh`) with `kubectl ate`, as the install's owner.
 4. Let Pi Roam reach the router: add `spiffe://cluster.local/ns/pi/sa/pi-roam` to atenet-router's allowed SPIFFE IDs,
    and add a NetworkPolicy in `ate-system` that admits Pi Roam's pod. These change the shared install.
 5. Apply `deploy/pi/celld.yaml.tmpl`, run `scripts/deploy-store-app.sh`, apply `deploy/pi/pi-roam-policy.yaml`, then
-   `deploy/homelab/pi-roam.yaml.tmpl` with `${HOST}` set. That install serves no ClusterTrustBundle or podCertificate
+   `deploy/homelab/pi-roam.yaml.tmpl` with `${HOST}` and `${SANDBOX_SIZES}` set (the sizes' JSON, as `cluster-up.sh`
+   makes it). That install serves no ClusterTrustBundle or podCertificate
    volumes, so this manifest gets the pod's certificate from a podcert-agent sidecar instead.
 6. Sign in with `scripts/owner-link.sh` (`KUBECTL` sets the kubectl command, such as one with `sudo` and the k3s
    kubeconfig).
